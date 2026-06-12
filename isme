@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+# Copyright 2026 Adam Holley
+# SPDX-License-Identifier: Apache-2.0
+"""isme: send a message into an interactive Claude Code session on another
+host (or this one) over SSH. Delivery on the remote side is a forced command
+(isme-deliver) bound to this machine's isme key in the remote
+~/.ssh/authorized_keys — the key cannot open a shell or run anything else.
+
+Usage:
+  isme HOST[:PORT] SESSION -m "message"        send a message
+  echo "msg" | isme HOST[:PORT] SESSION        message from stdin
+  isme HOST[:PORT] --list                      list sessions on HOST
+HOST may be user@host; PORT is the SSH port (default 22).
+Options:
+  -m, --message TEXT   message text (otherwise read from stdin)
+  -p, --pane PANE      target pane: "1" (pane of current window) or "0.1" (window.pane)
+  -f, --force          deliver even if the target pane isn't running claude
+  -i, --identity KEY   sender key (default $ISME_KEY or ~/.ssh/isme_ed25519)
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+
+DEFAULT_KEY = os.environ.get(
+    "ISME_KEY",
+    os.path.join(os.path.expanduser("~"), ".ssh", "isme_ed25519"),
+)
+
+
+def split_host_port(host_port):
+    host, port = host_port, None
+    if ":" in host_port:
+        h, _, p = host_port.rpartition(":")
+        if p.isdigit():
+            host, port = h, p
+    return host, port
+
+
+def local_tmux_pane():
+    """Address of the tmux pane this command runs in, so the receiver can
+    show a reply address. None when not inside tmux."""
+    pane_id = os.environ.get("TMUX_PANE")
+    if not os.environ.get("TMUX") or not pane_id:
+        return None
+    r = subprocess.run(
+        ["tmux", "display-message", "-p", "-t", pane_id,
+         "#{session_name}\t#{window_index}.#{pane_index}"],
+        capture_output=True, text=True,
+    )
+    parts = r.stdout.strip().split("\t") if r.returncode == 0 else []
+    if len(parts) != 2 or not all(parts):
+        return None
+    return {"session": parts[0], "pane": parts[1]}
+
+
+def ssh_run(host_port, key, action, payload=None):
+    if not os.path.exists(key):
+        sys.exit(f"isme: sender key {key} not found — run install.sh to "
+                 f"generate it, or point -i/$ISME_KEY at one")
+    host, port = split_host_port(host_port)
+    cmd = [
+        "ssh",
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "ConnectTimeout=10",
+        "-i", key,
+    ]
+    if port:
+        cmd += ["-p", port]
+    cmd += [host, action]
+    r = subprocess.run(
+        cmd, capture_output=True, text=True,
+        input=json.dumps(payload) if payload is not None else "",
+    )
+    if r.returncode == 255:  # ssh itself failed (unreachable, auth refused, ...)
+        detail = r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "connection or auth error"
+        sys.exit(f"isme: ssh to {host} failed: {detail}")
+    try:
+        return json.loads(r.stdout)
+    except json.JSONDecodeError:
+        detail = r.stderr.strip() or r.stdout.strip() or f"exit code {r.returncode}"
+        sys.exit(f"isme: unexpected reply from {host}: {detail}")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="isme", add_help=True)
+    ap.add_argument("host", metavar="HOST[:PORT]")
+    ap.add_argument("session", nargs="?")
+    ap.add_argument("-m", "--message")
+    ap.add_argument("-p", "--pane")
+    ap.add_argument("-f", "--force", action="store_true")
+    ap.add_argument("-i", "--identity", default=DEFAULT_KEY)
+    ap.add_argument("-l", "--list", action="store_true", help="list sessions on HOST")
+    args = ap.parse_args()
+
+    if args.list or not args.session:
+        result = ssh_run(args.host, args.identity, "list")
+        if result.get("status") != "ok":
+            sys.exit(f"isme: {result.get('detail', result)}")
+        print(f"sessions on {result['host']}:")
+        for p in result["panes"]:
+            mark = "claude" if p["claude"] else p["command"]
+            active = " (active pane)" if p["active"] else ""
+            print(f"  {p['session']}:{p['pane']}  [{mark}]{active}")
+        return
+
+    message = args.message if args.message is not None else sys.stdin.read()
+    if not message.strip():
+        sys.exit("isme: empty message")
+
+    payload = {
+        "session": args.session,
+        "message": message,
+        "force": args.force,
+    }
+    if args.pane:
+        payload["pane"] = args.pane
+    reply_to = local_tmux_pane()
+    if reply_to:
+        payload["reply_to"] = reply_to
+
+    result = ssh_run(args.host, args.identity, "send", payload)
+    if result.get("status") == "delivered":
+        print(f"delivered to {result['host']} session '{result['session']}' "
+              f"(pane {result['pane']}, running {result['pane_command']})")
+    else:
+        sys.exit(f"isme: {result.get('detail', result)}")
+
+
+if __name__ == "__main__":
+    main()

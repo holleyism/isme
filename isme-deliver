@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# Copyright 2026 Adam Holley
+# SPDX-License-Identifier: Apache-2.0
+"""isme-deliver: receiving end of isme, invoked by sshd as a
+forced command — not meant to be run by hand.
+
+Each sender machine gets one line in ~/.ssh/authorized_keys on this host:
+
+  command="/path/isme-deliver SENDER",restrict ssh-ed25519 AAAA... comment
+
+`restrict` disables PTY, port/agent/X11 forwarding; whatever the client asks
+to run, sshd executes only this script. The client picks an action via the
+ssh remote command (surfaced here as SSH_ORIGINAL_COMMAND):
+
+  list   -> JSON list of tmux sessions/panes on stdout
+  send   -> read JSON {"session","message","pane"?,"force"?} from stdin,
+            paste into the target pane as if typed, then submit
+
+Sender identity is the SENDER argument baked into the authorized_keys line
+plus the client IP from SSH_CONNECTION — never anything the payload claims.
+Config: ~/.config/isme/config may set ISME_ALLOWED_CMDS.
+"""
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".config", "isme", "config")
+MAX_BODY = 64 * 1024
+HOSTNAME = socket.gethostname()
+
+
+def read_config():
+    cfg = {}
+    try:
+        with open(CONFIG_FILE) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                cfg[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return cfg
+
+
+# Foreground commands accepted as "a Claude session": claude runs under node
+# (npm install) or as a binary named after its version, e.g. "2.1.174"
+# (native install on macOS).
+ALLOWED_CMDS = set(
+    os.environ.get(
+        "ISME_ALLOWED_CMDS",
+        read_config().get("ISME_ALLOWED_CMDS", "claude,node"),
+    ).split(",")
+)
+
+
+def looks_like_claude(cmd):
+    return cmd in ALLOWED_CMDS or re.fullmatch(r"\d+\.\d+\.\d+", cmd)
+
+
+# sshd gives forced commands a minimal PATH that misses Homebrew and
+# user-local bins (tmux lives there on macOS)
+os.environ["PATH"] = os.pathsep.join(
+    [os.environ.get("PATH", "/usr/bin:/bin"),
+     "/opt/homebrew/bin", "/usr/local/bin",
+     os.path.join(os.path.expanduser("~"), ".local", "bin")]
+)
+
+
+def tmux(*args, input_text=None):
+    return subprocess.run(
+        ["tmux", *args], capture_output=True, text=True, input=input_text
+    )
+
+
+def list_panes():
+    r = tmux(
+        "list-panes", "-a", "-F",
+        "#{session_name}\t#{window_index}.#{pane_index}\t#{pane_current_command}\t#{?pane_active,active,}",
+    )
+    if r.returncode != 0:
+        return []
+    panes = []
+    for line in r.stdout.splitlines():
+        sess, pane, cmd, active = (line.split("\t") + [""] * 4)[:4]
+        panes.append({
+            "session": sess,
+            "pane": pane,
+            "command": cmd,
+            "active": active == "active",
+            "claude": bool(looks_like_claude(cmd)),
+        })
+    return panes
+
+
+def deliver(session, pane, message, force):
+    """Returns (ok, dict)."""
+    if tmux("has-session", "-t", f"={session}").returncode != 0:
+        return False, {"status": "error",
+                       "detail": f"cannot send: no active tmux session '{session}' on {HOSTNAME}"}
+
+    # Trailing colon is required for pane-level targets ("=name" alone
+    # resolves inconsistently). "1" -> pane 1 of the session's current
+    # window; "0.1" -> window 0, pane 1; empty -> session's active pane.
+    if pane:
+        suffix = pane if "." in pane else f".{pane}"
+    else:
+        suffix = ""
+    target = f"={session}:{suffix}"
+
+    r = tmux("display-message", "-p", "-t", target, "#{pane_current_command}")
+    if r.returncode != 0:
+        return False, {"status": "error",
+                       "detail": f"cannot send: pane '{pane}' not found in session '{session}'"}
+    pane_cmd = r.stdout.strip()
+    if not looks_like_claude(pane_cmd) and not force:
+        return False, {"status": "error",
+                       "detail": f"cannot send: target pane is running '{pane_cmd}', "
+                                 f"not a claude session (use force to override)"}
+
+    r = tmux("load-buffer", "-b", "isme", "-", input_text=message)
+    if r.returncode != 0:
+        return False, {"status": "error", "detail": f"tmux load-buffer failed: {r.stderr.strip()}"}
+    r = tmux("paste-buffer", "-p", "-d", "-b", "isme", "-t", target)
+    if r.returncode != 0:
+        return False, {"status": "error", "detail": f"tmux paste-buffer failed: {r.stderr.strip()}"}
+    time.sleep(0.3)  # let the TUI ingest the paste before submitting
+    r = tmux("send-keys", "-t", target, "Enter")
+    if r.returncode != 0:
+        return False, {"status": "error", "detail": f"tmux send-keys failed: {r.stderr.strip()}"}
+
+    return True, {"status": "delivered", "host": HOSTNAME,
+                  "session": session, "pane": pane or "active", "pane_command": pane_cmd}
+
+
+def reply_addr(rt):
+    """Sender-supplied return address from the payload. Surfaced as labeled
+    DATA, never a ready-to-run command, and only after a conservative charset
+    check. It is whatever the remote side claims, so it stays OUTSIDE the
+    verified [isme from ...] provenance bracket — the bracket must keep
+    meaning 'host-verified only'."""
+    if not isinstance(rt, dict):
+        return ""
+    sess = str(rt.get("session") or "")
+    pane = str(rt.get("pane") or "")
+    if not re.fullmatch(r"[\w.-]{1,64}", sess):
+        return ""
+    addr = f"session={sess}"
+    if re.fullmatch(r"\d{1,4}\.\d{1,4}", pane):
+        addr += f" pane={pane}"
+    return f" (sender-supplied reply addr — {addr})"
+
+
+def reply(ok, payload):
+    print(json.dumps(payload))
+    sys.exit(0 if ok else 1)
+
+
+def main():
+    sender = sys.argv[1] if len(sys.argv) > 1 else "unknown"
+    conn = os.environ.get("SSH_CONNECTION", "").split()
+    client_ip = conn[0] if conn else "?"
+    action = os.environ.get("SSH_ORIGINAL_COMMAND", "").strip()
+
+    if action == "list":
+        reply(True, {"status": "ok", "host": HOSTNAME, "panes": list_panes()})
+
+    if action != "send":
+        reply(False, {"status": "error",
+                      "detail": f"unknown action {action!r}; expected 'send' or 'list'"})
+
+    data = sys.stdin.read(MAX_BODY + 1)
+    if len(data) > MAX_BODY:
+        reply(False, {"status": "error", "detail": "message too large"})
+    try:
+        req = json.loads(data)
+        session = str(req["session"])
+        message = str(req["message"])
+    except (KeyError, ValueError, json.JSONDecodeError):
+        reply(False, {"status": "error",
+                      "detail": "stdin must be JSON with 'session' and 'message'"})
+    if not message.strip():
+        reply(False, {"status": "error", "detail": "empty message"})
+
+    hint = reply_addr(req.get("reply_to"))
+    tagged = f"[isme from {sender} ({client_ip})]{hint} {message}"
+    ok, payload = deliver(session, str(req.get("pane") or ""), tagged,
+                          bool(req.get("force")))
+    reply(ok, payload)
+
+
+if __name__ == "__main__":
+    main()
